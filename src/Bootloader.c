@@ -14,6 +14,10 @@
 #include "bl-flash.h"
 #include "core/simple-timer.h"
 #include "core/fw-info.h"
+#include "ascon/api.h"
+#include "ascon/ascon.h"
+#include "ascon/permutations.h"
+#include "ascon/word.h"
 
 #define UART_PORT GPIOA
 #define TX_PIN GPIO9
@@ -38,7 +42,7 @@ typedef enum bl_state_t{
     State_Done,
 }bl_state_t;
 
-static const uint8_t secret_key[AES_BLOCK_SIZE] = {
+static const uint8_t secret_key[16] = {
     0x00,0x01,0x02,0x03,
     0x04,0x05,0x06,0x07,
     0x08,0x09,0x0a,0x0b,
@@ -51,6 +55,8 @@ static uint32_t bytes_written = 0;
 static uint8_t sync_seq[4] = {0};
 static timer_t timer;
 static packet_t packet;
+
+static firmware_info_t* firmware_info = (firmware_info_t*)FW_INFO_START_ADD;
 
 static void gpio_setup(void){
     rcc_periph_clock_enable(RCC_GPIOA);
@@ -79,7 +85,6 @@ static void aes_cbc_mac_step(AES_Block_t aes_state,AES_Block_t prev_state,const 
 }
 
 static bool validate_fw_img(void){
-    firmware_info_t* firmware_info = (firmware_info_t*)FW_INFO_START_ADD;
     const uint8_t* signature = (const uint8_t*)SIGNATURE_ADDRESS;
 
     if(firmware_info->sentinel != FW_INFO_SENTINEL) return false;
@@ -126,6 +131,85 @@ static bool validate_fw_img(void){
     }
 
     return !memcmp(signature,aes_state,AES_BLOCK_SIZE);
+}
+
+typedef struct{
+    ascon_state_t state;
+    uint8_t word[8];
+    uint8_t word_length;
+    uint8_t word_index;
+}ascon_mac_stream_t;
+
+static void ascon_mac_stream_absorb_word(ascon_mac_stream_t* ctx){
+    ctx->state.x[ctx->word_index] ^= LOADBYTES(ctx->word,8);
+    ctx->word_length = 0;
+
+    ctx->word_index++;
+    if(ctx->word_index == 4){
+        ctx->word_index = 0;
+        P12(&ctx->state);
+    }
+}
+
+static void ascon_mac_stream_init(ascon_mac_stream_t* ctx,const uint8_t* key){
+    ctx->state.x[0] = ASCON_MAC_IV;
+    ctx->state.x[1] = LOADBYTES(key,8);
+    ctx->state.x[2] = LOADBYTES(key+8,8);
+    ctx->state.x[3] = 0;
+    ctx->state.x[4] = 0;
+    ctx->word_length = 0;
+    ctx->word_index = 0;
+    P12(&ctx->state);
+}
+
+static void ascon_mac_stream_update(ascon_mac_stream_t* ctx,
+                                    const uint8_t* data,uint32_t length){
+    while(length > 0){
+        ctx->word[ctx->word_length++] = *data++;
+        length--;
+        if(ctx->word_length == 8){
+            ascon_mac_stream_absorb_word(ctx);
+        }
+    }
+}
+
+static void ascon_mac_stream_final(ascon_mac_stream_t* ctx,
+                                   uint8_t tag[CRYPTO_BYTES]){
+    ctx->state.x[ctx->word_index] ^= LOADBYTES(ctx->word,ctx->word_length);
+    ctx->state.x[ctx->word_index] ^= PAD(ctx->word_length);
+    ctx->state.x[4] ^= DSEP();
+    P12(&ctx->state);
+
+    STOREBYTES(tag,ctx->state.x[0],8);
+    STOREBYTES(tag+8,ctx->state.x[1],8);
+}
+
+static bool validate_fw_img_ascon(void){
+    const uint8_t* application = (const uint8_t*)MAIN_APP_START_ADD;
+    const uint8_t* signature = (const uint8_t*)SIGNATURE_ADDRESS;
+    const uint32_t signature_offset = SIGNATURE_ADDRESS - MAIN_APP_START_ADD;
+    ascon_mac_stream_t mac;
+    uint8_t calculated_tag[CRYPTO_BYTES];
+    uint8_t difference = 0;
+
+    if(firmware_info->sentinel != FW_INFO_SENTINEL) return false;
+    if(firmware_info->device_id != DEVICE_ID) return false;
+    if(firmware_info->length < signature_offset + CRYPTO_BYTES) return false;
+    if(firmware_info->length > MAX_FLASH_APP_SIZE) return false;
+
+    ascon_mac_stream_init(&mac,secret_key);
+    ascon_mac_stream_update(&mac,application,signature_offset);
+    ascon_mac_stream_update(
+        &mac,
+        application + signature_offset + CRYPTO_BYTES,
+        firmware_info->length - signature_offset - CRYPTO_BYTES
+    );
+    ascon_mac_stream_final(&mac,calculated_tag);
+
+    for(uint8_t i = 0; i < CRYPTO_BYTES; i++){
+        difference |= calculated_tag[i] ^ signature[i];
+    }
+    return difference == 0;
 }
 
 static void bootloading_failed(void){
@@ -318,7 +402,19 @@ int main(void){
     uart_teardown();
     system_teardown();
 
-    if(validate_fw_img()){
+    // AES-CBC-MAC
+    // 
+    // if(validate_fw_img()){
+    //     jump_to_main();
+    // }else{
+    //     scb_reset_core();
+    // }
+    //
+    // OR
+    // 
+    // ASCON-MAC
+    // 
+    if(validate_fw_img_ascon()){
         jump_to_main();
     }else{
         scb_reset_core();
